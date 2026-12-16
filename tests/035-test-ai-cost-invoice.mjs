@@ -230,10 +230,123 @@ assert.deepEqual(staticRowsFromInvoices_(items, 10), [
 ]);
 assert.deepEqual(staticRowsFromInvoices_(items, 8), []);
 
-// the backfill mailbox must only be set in the deployed script, never in the (public) repository
-assert.match(fs.readFileSync(COST, 'utf8'), /^const INVOICE_BACKFILL_MAILBOX = 'mailbox@example\.com';$/m,
-    'INVOICE_BACKFILL_MAILBOX must stay the placeholder in the repository');
-assert.match(fs.readFileSync(COST, 'utf8'), /^const CHATGPT_INVOICE_BACKFILL_SEARCH = CHATGPT_INVOICE_SEARCH;$/m,
-    'CHATGPT_INVOICE_BACKFILL_SEARCH must stay the default in the repository');
+// OpenAI mails no invoice PDF but links the Stripe hosted invoice page (plain text and HTML part, each invoice once)
+const stripeInvoicePdfEndpoints_ = createTestFunctionWrapper(COST, 'stripeInvoicePdfEndpoints_');
+const mailText = 'Total: €10.00  View invoice\n<https://invoice.stripe.com/i/acct_1AbC/live_YWJj-d_EF?s=ap>\n'
+    + '<a href="https://invoice.stripe.com/i/acct_1AbC/live_YWJj-d_EF?s=ap&amp;x=1">View invoice</a>'
+    + '<a href="https://invoice.stripe.com/i/acct_1AbC/live_Other">2nd</a> <a href="https://stripe.com/i/acct_1/x">no</a>';
+assert.deepEqual(stripeInvoicePdfEndpoints_(mailText), [
+    'https://invoicedata.stripe.com/invoice_pdf_file_url/acct_1AbC/live_YWJj-d_EF?s=ap',
+    'https://invoicedata.stripe.com/invoice_pdf_file_url/acct_1AbC/live_Other',
+]);
+assert.deepEqual(stripeInvoicePdfEndpoints_(''), []);
+
+// readInvoices_: a mail without PDF attachment, its linked invoice is downloaded from Stripe
+const chatgptPdf = buildPdf([
+    [30, 60, 'Invoice'],
+    [30, 80, 'Invoice number'], [130, 80, 'WXYZ5678-0042'],
+    [30, 90, 'Date of issue'], [130, 90, 'March 3, 2026'],
+    [30, 120, 'OpenAI Ireland Limited'], [300, 120, 'Bill to'],
+    [30, 200, 'Description'], [350, 200, 'Qty'], [420, 200, 'Unit price'], [500, 200, 'Tax'], [550, 200, 'Amount'],
+    [30, 215, 'Remaining time on 3 × ChatGPT Business Subscription'], [350, 215, '3'], [500, 215, '0%'], [550, 215, '€30.00'],
+    [30, 235, 'Unused time on 2 × ChatGPT Business Subscription'], [350, 235, '2'], [500, 235, '0%'], [550, 235, '-€20.00'],
+    [300, 280, 'Subtotal'], [550, 280, '€10.00'],
+    [300, 290, 'Total'], [550, 290, '€10.00'],
+]);
+const readInvoices_ = createTestFunctionWrapper(COST, 'readInvoices_');
+const b64 = text => Buffer.from(text).toString('base64url');
+const fetched = [];
+globalThis.PdfText = PdfText;
+globalThis.Utilities = {
+    base64DecodeWebSafe: data => [...Buffer.from(data, 'base64url')].map(b => (b << 24) >> 24),  // signed, like GAS
+    newBlob: bytes => ({getDataAsString: () => Buffer.from(bytes.map(b => b & 0xff)).toString('utf8')}),
+};
+globalThis.UrlFetchApp = {
+    fetch: url => {
+        fetched.push(url);
+        const response = (code, body) => ({
+            getResponseCode: () => code,
+            getContentText: () => String(body),
+            getBlob: () => ({getBytes: () => [...body].map(b => (b << 24) >> 24)}),
+        });
+        if (url.startsWith('https://invoicedata.stripe.com/invoice_pdf_file_url/acct_1AbC/live_YWJj')) {
+            return response(200, JSON.stringify({file_url: 'https://files.example/invoice.pdf'}));
+        }
+        return url === 'https://files.example/invoice.pdf' ? response(200, chatgptPdf) : response(404, 'not found');
+    },
+};
+const linkMail = {payload: {mimeType: 'multipart/alternative', parts: [
+    {mimeType: 'text/plain', filename: '', body: {data: b64('View invoice <https://invoice.stripe.com/i/acct_1AbC/live_YWJj?s=ap>')}},
+    {mimeType: 'text/html', filename: '', body: {data: b64('<a href="https://invoice.stripe.com/i/acct_1AbC/live_YWJj?s=ap">x</a>')}},
+]}};
+const gmailMock = message => ({
+    getUserMessage: () => message,
+    getUserMessageAttachmentBytes: () => { throw new Error('no attachments expected'); },
+});
+const linked = readInvoices_(gmailMock(linkMail), 'mailbox', 'm1', INVOICE_SOURCES['chatgpt']);
+assert.deepEqual(linked.map(i => [i.number, i.date, i.total, i.items.map(it => it.amount)]),
+    [['WXYZ5678-0042', '2026-03-03', 10, [30, -20]]]);
+assert.deepEqual(fetched, ['https://invoicedata.stripe.com/invoice_pdf_file_url/acct_1AbC/live_YWJj?s=ap',
+    'https://files.example/invoice.pdf'], 'each linked invoice must be downloaded once');
+
+// links are not followed when the mail has an invoice PDF attached, a failed download fails the mail
+fetched.length = 0;
+const attachedMail = {payload: {mimeType: 'multipart/mixed', parts: [linkMail.payload,
+    {mimeType: 'application/pdf', filename: 'Invoice-WXYZ5678-0042.pdf', body: {data: chatgptPdf.toString('base64url')}}]}};
+assert.equal(readInvoices_(gmailMock(attachedMail), 'mailbox', 'm2', INVOICE_SOURCES['chatgpt']).length, 1);
+assert.deepEqual(fetched, []);
+const brokenLinkMail = {payload: {mimeType: 'text/plain', filename: '',
+    body: {data: b64('https://invoice.stripe.com/i/acct_1AbC/live_Gone1234567890abcdef')}}};
+assert.throws(() => readInvoices_(gmailMock(brokenLinkMail), 'mailbox', 'm3', INVOICE_SOURCES['chatgpt']),
+    /^Error: HTTP 404 fetching the PDF link of Stripe invoice acct_1AbC\/live_Gone123\.\.\.$/);
+
+// Run a function of the code under test with some of its functions replaced (later declarations win).
+function runWithOverrides(functionName, overrides, args) {
+    return Function('overrides', 'args', `"use strict"; ${fs.readFileSync(COST)};
+        ${Object.keys(overrides).map(name => `function ${name}() { return overrides.${name}(...arguments); }`).join('\n')}
+        return ${functionName}(...args);`)(overrides, args);
+}
+
+globalThis.Logger = {log: () => {}};
+
+// the invoice ledger records each invoice once and recalculates the months of new invoices
+const saved = {appended: [], updated: []};
+const ledgerOverrides = {
+    readInvoiceLedger_: (spreadsheet, year) => year === 2026
+        ? [{date: '2026-01-05', invoice: 'WXYZ5678-0001', provider: 'chatgpt', message_id: 'm0'}] : [],
+    appendInvoiceLedger_: (spreadsheet, year, items) => saved.appended.push([year, items.map(i => i.invoice + ' ' + i.amount)]),
+    updateStaticDataFromInvoices_: (spreadsheet, provider, year, month, items) => saved.updated.push([provider, year, month, items.length]),
+};
+const ledgerResult = runWithOverrides('(function(s, p) { const l = openInvoiceLedger_(s, p); l.load(2026); return l; })',
+    ledgerOverrides, [{}, 'chatgpt']);
+assert.equal(ledgerResult.hasMessage('m0'), true);
+ledgerResult.add({number: 'WXYZ5678-0001', date: '2026-01-05', currency: 'EUR', total: 1, items: [{amount: 1}]}, 'm1');
+ledgerResult.add(linked[0], 'link');
+ledgerResult.add(linked[0], 'link');
+assert.equal(ledgerResult.newItemCount(), 2, 'recorded invoices must be skipped by invoice number');
+ledgerResult.save();
+assert.deepEqual(saved, {appended: [[2026, ['WXYZ5678-0042 30', 'WXYZ5678-0042 -20']]], updated: [['chatgpt', 2026, 3, 3]]});
+
+// importChatgptInvoiceLinks: links from a script property (deleted afterwards), nothing recorded if one fails
+const properties = {'AiCost.invoiceImportLinks': ' https://invoice.stripe.com/i/acct_1AbC/live_YWJj?s=pd\n'};
+globalThis.PropertiesService = {getScriptProperties: () => ({
+    getProperty: name => properties[name] ?? null,
+    deleteProperty: name => { delete properties[name]; },
+})};
+globalThis.SpreadsheetApp = {getActiveSpreadsheet: () => ({})};
+saved.appended.length = saved.updated.length = 0;
+runWithOverrides('importChatgptInvoiceLinks', ledgerOverrides, []);
+assert.deepEqual(saved, {appended: [[2026, ['WXYZ5678-0042 30', 'WXYZ5678-0042 -20']]], updated: [['chatgpt', 2026, 3, 3]]});
+assert.deepEqual(properties, {}, 'the links must be deleted after the import');
+assert.throws(() => runWithOverrides('importChatgptInvoiceLinks', ledgerOverrides, []), /Set script property AiCost\.invoiceImportLinks/);
+properties['AiCost.invoiceImportLinks'] = 'https://invoice.stripe.com/i/acct_1AbC/live_YWJj https://invoice.stripe.com/i/acct_1AbC/live_Gone1234567890';
+saved.appended.length = saved.updated.length = 0;
+assert.throws(() => runWithOverrides('importChatgptInvoiceLinks', ledgerOverrides, []), /HTTP 404 .* acct_1AbC\/live_Gone123\.\.\.$/);
+assert.deepEqual(saved, {appended: [], updated: []});
+assert.equal(Object.keys(properties).length, 1, 'the links must be kept if the import fails');
+
+// the links grant access to the invoices: the repository must never contain one
+assert.doesNotMatch(fs.readFileSync(COST, 'utf8'), /invoice\.stripe\.com\/i\/acct_[A-Za-z0-9]+\/live_[A-Za-z0-9_-]{20,}/,
+    'Stripe invoice links must only be set in the script property, never in the code');
 
 console.log('AI cost invoice tests passed');
