@@ -2,7 +2,7 @@
  * Fetch AI usage and cost statistics from LLM provider APIs and write to a Google Sheet.
  *
  * Supported sources: anthropic, claude-code, openai, chatgpt (ChatGPT workspace usage),
- *                    Claude Team and ChatGPT Business invoices (PDF attachments in a Gmail mailbox)
+ *                    Claude Team and ChatGPT Business invoices (PDFs attached to or linked in mails of a Gmail mailbox)
  *
  * All costs are written in EUR (we are billed in EUR). Provider APIs report USD, which is
  * converted using the ECB reference rate of the usage day (see Currency.convertCurrency).
@@ -13,7 +13,7 @@
  * the claude.ai Team plan are not exposed by any API. They, and the extra usage of the Team plan, are
  * taken from the invoices Anthropic sends by mail (see fetchInvoices_). Without invoices,
  * user_count must be corrected by hand from the claude.ai members export. ChatGPT workspace seats (provider chatgpt)
- * are carried forward the same way and taken from the ChatGPT Business invoices OpenAI sends by mail.
+ * are carried forward the same way and taken from the ChatGPT Business invoices linked in the mails OpenAI sends.
  *
  * Script Properties:
  *   AiCost.anthropicAdminKey          Anthropic admin API key (for anthropic + claude-code sources)
@@ -76,11 +76,21 @@ const STATIC_INVOICE_TYPES = [STATIC_EXTRA_USAGE_TYPE, STATIC_SEAT_ADJUSTMENT_TY
 const INVOICE_MAILBOX_PROP = PROPERTY_PREFIX + 'invoiceMailbox';
 const SERVICE_ACCOUNT_CREDENTIALS_PROP = PROPERTY_PREFIX + 'serviceAccountCredentials';
 /** Gmail search expression selecting candidate invoice mails (sent by Stripe on behalf of Anthropic, each with
- *  an Invoice-<number>.pdf and a Receipt-<number>.pdf attachment). */
-const CLAUDE_INVOICE_SEARCH = 'from:invoice+statements@mail.anthropic.com has:attachment filename:pdf';
-/** Gmail search expression selecting candidate ChatGPT Business invoice mails (sent by Stripe on behalf of OpenAI,
- *  with an Invoice-<number>.pdf attachment). Broad on purpose, parseInvoice_ ignores PDFs not issued by OpenAI. */
-const CHATGPT_INVOICE_SEARCH = 'from:openai.com has:attachment filename:pdf';
+ *  an Invoice-<number>.pdf and a Receipt-<number>.pdf attachment). Anthropic, PBC sends them from
+ *  invoice+statements@mail.anthropic.com, Anthropic Ireland, Limited from an invoice+statements+acct_...@stripe.com
+ *  address. Broad on purpose, parseInvoice_ ignores PDFs not issued by Anthropic. */
+const CLAUDE_INVOICE_SEARCH = '{from:invoice+statements@mail.anthropic.com from:stripe.com} has:attachment filename:pdf';
+/** Gmail search expression selecting candidate ChatGPT Business invoice mails. OpenAI attaches no PDF: its mails
+ *  ("You added new seats ...", "Your ChatGPT Business subscription was billed") link the Stripe hosted invoice page,
+ *  whose PDF is downloaded (see readInvoices_). Gmail doesn't index links, so every mail of OpenAI is read, mails
+ *  without invoice are skipped. Invoices forwarded as PDF attachments are found by a backfill search expression. */
+const CHATGPT_INVOICE_SEARCH = 'from:openai.com';
+/** Link to a Stripe hosted invoice page in a mail body, like https://invoice.stripe.com/i/acct_123/live_abc?s=ap
+ *  (group 1: account and invoice token, group 2: query). */
+const STRIPE_INVOICE_LINK = /https:\/\/invoice\.stripe\.com\/i\/(acct_[A-Za-z0-9]+\/[A-Za-z0-9_-]+)(\?[^\s"'<>)\]]*)?/g;
+/** Endpoint the download button of a Stripe hosted invoice page calls (undocumented): answers {"file_url": ...}, a
+ *  short lived link to the invoice PDF. Append the account and invoice token (and query) of the hosted invoice link. */
+const STRIPE_INVOICE_PDF_ENDPOINT = 'https://invoicedata.stripe.com/invoice_pdf_file_url/';
 /** Name prefix of the sheets listing every parsed invoice line item (one sheet per invoice year). */
 const INVOICE_SHEET_PREFIX = 'Invoices-';
 /** Columns of the Invoices-<year> sheets. provider was added later, rows without one are claude-code. */
@@ -182,25 +192,6 @@ function backfillAiCosts(startDate, endDate) {
         throw new Error('startDate and endDate are required (YYYY-MM-DD, endDate exclusive)');
     }
     fetchAiCostsForRange_(startDate, endDate);
-}
-
-/** Throwaway: re-fetch 2026 from 2026-01-01 up to today, one call per month to stay within API bucket limits.
- *  Completed months are remembered in a script property, so re-running after a timeout resumes. Remove once done. */
-function backfill2026() {
-    const props = getScriptProperties_();
-    const doneProp = PROPERTY_PREFIX + 'backfill2026Done';
-    const endDate = defaultEndDate_();
-    const pad = function(m) { return (m < 10 ? '0' : '') + m; };
-    for (let month = 1; month <= 12; month++) {
-        const start = '2026-' + pad(month) + '-01';
-        if (start >= endDate) break;
-        const done = (props.getProperty(doneProp) || '').split(',').filter(String);
-        if (done.indexOf(String(month)) >= 0) continue;
-        const nextMonth = month === 12 ? '2027-01-01' : '2026-' + pad(month + 1) + '-01';
-        backfillAiCosts(start, nextMonth < endDate ? nextMonth : endDate);
-        props.setProperty(doneProp, done.concat(String(month)).join(','));
-    }
-    Logger.log('Backfill 2026 complete');
 }
 
 function fetchAiCostsForRange_(startDate, endDate) {
@@ -356,81 +347,38 @@ function backfillInvoices_(provider, startDate, endDate, mailbox, searchExpressi
 }
 
 
-/** Throwaway: mailbox the Claude Team invoices were sent to before they went to AiCost.invoiceMailbox.
- *  Set it only in the deployed copy (Apps Script editor or a local edit followed by `make ai-cost/`), never commit
- *  the actual address. */
-const INVOICE_BACKFILL_MAILBOX = 'mailbox@example.com';
+/** Throwaway: script property listing the links of ChatGPT Business invoices to import (see importChatgptInvoiceLinks),
+ *  separated by white space. Set it only in the project settings, never in code: each link grants access to its invoice. */
+const INVOICE_IMPORT_LINKS_PROP = PROPERTY_PREFIX + 'invoiceImportLinks';
 
-/** Throwaway: import the 2026 Claude Team invoices of INVOICE_BACKFILL_MAILBOX, one call per month.
+/** Throwaway: import the ChatGPT Business invoices linked in AiCost.invoiceImportLinks.
  *
- *  Only mails matching CLAUDE_INVOICE_SEARCH (Anthropic's invoice sender) are read. Invoices already recorded
- *  (e.g. also received by AiCost.invoiceMailbox) are skipped by invoice number. Completed months are remembered in a
- *  script property, so re-running after a timeout resumes. The impersonation token of the mailbox is deleted
- *  afterwards. Remove once done. */
-function backfillClaudeInvoices2026() {
-    if (!/^[^@\s]+@[^@\s]+$/.test(INVOICE_BACKFILL_MAILBOX) || /@example\.com$/.test(INVOICE_BACKFILL_MAILBOX)) {
-        throw new Error('Set INVOICE_BACKFILL_MAILBOX in the deployed script first');
-    }
+ *  For the monthly renewal invoices OpenAI mailed elsewhere than AiCost.invoiceMailbox. Their links are the "View invoice
+ *  online" link of the PDF or the "View invoice" link of OpenAI's mail (https://invoice.stripe.com/i/acct_.../live_...).
+ *  All invoices are downloaded and parsed before any is recorded, invoices already recorded are skipped by invoice
+ *  number. The property is deleted afterwards. Remove once done. */
+function importChatgptInvoiceLinks() {
     const props = getScriptProperties_();
-    const doneProp = PROPERTY_PREFIX + 'invoiceBackfill2026Done';
-    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-    const pad = function(m) { return (m < 10 ? '0' : '') + m; };
-    try {
-        for (let month = 1; month <= 10; month++) {
-            const done = (props.getProperty(doneProp) || '').split(',').filter(String);
-            if (done.indexOf(String(month)) >= 0) continue;
-            // AiCost.invoiceMailbox has the invoices from 2026-10-14 on, the overlap is skipped by invoice number
-            const end = month === 10 ? '2026-10-16' : '2026-' + pad(month + 1) + '-01';
-            fetchInvoices_(spreadsheet, 'claude-code', INVOICE_BACKFILL_MAILBOX, '2026-' + pad(month) + '-01', end);
-            props.setProperty(doneProp, done.concat(String(month)).join(','));
+    const text = props.getProperty(INVOICE_IMPORT_LINKS_PROP) || '';
+    const urls = stripeInvoicePdfEndpoints_(text);
+    if (!urls.length) {
+        throw new Error('Set script property ' + INVOICE_IMPORT_LINKS_PROP + ' to the Stripe invoice links first');
+    }
+    const source = INVOICE_SOURCES['chatgpt'];
+    const invoices = urls.map(function(url) {
+        const invoice = parseInvoice_(PdfText.extractLines(fetchStripeInvoicePdf_(url)), source);
+        if (!invoice) {
+            throw new Error('Not a ' + source.name + ' invoice: Stripe invoice ' + stripeInvoiceLabel_(url));
         }
-    } finally {
-        // don't keep an access token to the mailbox in the script properties
-        OAuth2.createService('GmailClientV1-' + INVOICE_BACKFILL_MAILBOX)
-            .setPropertyStore(PropertiesService.getScriptProperties())
-            .reset();
-    }
-    Logger.log('Invoice backfill 2026 complete');
-}
+        return invoice;
+    });
 
-
-/** Throwaway: Gmail search expression selecting the ChatGPT Business invoice mails in INVOICE_BACKFILL_MAILBOX.
- *  Forwarded invoices aren't sent by OpenAI, so CHATGPT_INVOICE_SEARCH may miss them; set a narrower expression
- *  (e.g. 'Invoice-ABCD1234 has:attachment filename:pdf') only in the deployed copy, like INVOICE_BACKFILL_MAILBOX. */
-const CHATGPT_INVOICE_BACKFILL_SEARCH = CHATGPT_INVOICE_SEARCH;
-
-/** Throwaway: import the 2026 ChatGPT Business invoices of INVOICE_BACKFILL_MAILBOX up to today, one call per month.
- *
- *  Only mails matching CHATGPT_INVOICE_BACKFILL_SEARCH are read. Invoices already recorded are skipped by invoice
- *  number. Completed months are remembered in a script property, so re-running after a timeout resumes. The
- *  impersonation token of the mailbox is deleted afterwards. Remove once done. */
-function backfillChatGptInvoices2026() {
-    if (!/^[^@\s]+@[^@\s]+$/.test(INVOICE_BACKFILL_MAILBOX) || /@example\.com$/.test(INVOICE_BACKFILL_MAILBOX)) {
-        throw new Error('Set INVOICE_BACKFILL_MAILBOX in the deployed script first');
-    }
-    const props = getScriptProperties_();
-    const doneProp = PROPERTY_PREFIX + 'chatgptInvoiceBackfill2026Done';
     const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-    const endDate = defaultEndDate_();
-    const pad = function(m) { return (m < 10 ? '0' : '') + m; };
-    try {
-        for (let month = 1; month <= 12; month++) {
-            const start = '2026-' + pad(month) + '-01';
-            if (start >= endDate) break;
-            const done = (props.getProperty(doneProp) || '').split(',').filter(String);
-            if (done.indexOf(String(month)) >= 0) continue;
-            const nextMonth = month === 12 ? '2027-01-01' : '2026-' + pad(month + 1) + '-01';
-            fetchInvoices_(spreadsheet, 'chatgpt', INVOICE_BACKFILL_MAILBOX, start, nextMonth < endDate ? nextMonth : endDate,
-                CHATGPT_INVOICE_BACKFILL_SEARCH);
-            props.setProperty(doneProp, done.concat(String(month)).join(','));
-        }
-    } finally {
-        // don't keep an access token to the mailbox in the script properties
-        OAuth2.createService('GmailClientV1-' + INVOICE_BACKFILL_MAILBOX)
-            .setPropertyStore(PropertiesService.getScriptProperties())
-            .reset();
-    }
-    Logger.log('ChatGPT invoice backfill 2026 complete');
+    const ledger = openInvoiceLedger_(spreadsheet, 'chatgpt');
+    invoices.forEach(function(invoice) { ledger.add(invoice, 'link'); });
+    Logger.log('  %s invoices: %s links, %s new line items', source.name, urls.length, ledger.newItemCount());
+    ledger.save();
+    props.deleteProperty(INVOICE_IMPORT_LINKS_PROP);
 }
 
 
@@ -1086,7 +1034,8 @@ function latestMonthRows_(rows, beforeMonth, provider) {
  *
  * Anthropic bills the Team plan seats and every auto recharge of extra usage by invoice (several per day,
  * depending on usage), OpenAI the ChatGPT Business seats monthly plus every seat change (prorated).
- * Each invoice is mailed with a PDF attachment, which is parsed (see parseInvoice_) and its line items are
+ * Anthropic attaches the invoice PDF to its mails, OpenAI links the Stripe hosted invoice, whose PDF is downloaded
+ * (see readInvoices_). The PDF is parsed (see parseInvoice_) and its line items are
  * appended to the Invoices-<year> sheet (shared by all providers). That sheet is the record of the invoices seen,
  * keyed by provider and invoice number (receipts and repeated mails of an invoice are skipped) and message ID (mails
  * already handled are not fetched again).
@@ -1117,10 +1066,49 @@ function fetchInvoices_(spreadsheet, provider, mailbox, startDate, endDate, sear
     Logger.log('  Searching %s for: %s', mailbox, query);
     const messages = gmail.listUserMessages(mailbox, query, null, false);
 
+    const ledger = openInvoiceLedger_(spreadsheet, provider);
+    for (let year = +startDate.slice(0, 4) - 1; year <= +endDate.slice(0, 4); year++) {
+        ledger.load(year);
+    }
+
+    let firstError = null;
+    for (const messageRef of messages) {
+        if (ledger.hasMessage(messageRef.id)) {
+            continue;
+        }
+        try {
+            for (const invoice of readInvoices_(gmail, mailbox, messageRef.id, source)) {
+                ledger.add(invoice, messageRef.id);
+            }
+        } catch (e) {
+            Logger.log('  Failed to read invoice mail %s: %s', messageRef.id, e.message);
+            firstError = firstError || e;
+        }
+    }
+
+    Logger.log('  %s invoices: %s mails, %s new line items', source.name, messages.length, ledger.newItemCount());
+    ledger.save();
+
+    if (firstError) {
+        throw firstError;
+    }
+}
+
+
+/** The invoice line items of the Invoices-<year> sheets (read when first needed), to record new invoices of a provider.
+ *
+ * Invoices are recorded once, keyed by provider and invoice number. save() appends the new line items to the sheets
+ * and recalculates the Static-Data-<year> rows of each month with new invoices (see updateStaticDataFromInvoices_).
+ *
+ * @param {Spreadsheet} spreadsheet The spreadsheet holding the Invoices-<year> and Static-Data-<year> sheets.
+ * @param {string} provider The subscription's key in INVOICE_SOURCES (its Static-Data provider).
+ */
+function openInvoiceLedger_(spreadsheet, provider) {
     const ledger = {};
     const knownMessages = new Set();
     const knownInvoices = new Set();
-    const loadLedger = function(year) {
+    const newItems = [];
+    const load = function(year) {
         if (!ledger[year]) {
             ledger[year] = readInvoiceLedger_(spreadsheet, year);
             for (const item of ledger[year]) {
@@ -1129,95 +1117,161 @@ function fetchInvoices_(spreadsheet, provider, mailbox, startDate, endDate, sear
             }
         }
     };
-    for (let year = +startDate.slice(0, 4) - 1; year <= +endDate.slice(0, 4); year++) {
-        loadLedger(year);
-    }
 
-    const newItems = [];
-    let firstError = null;
-    for (const messageRef of messages) {
-        if (knownMessages.has(messageRef.id)) {
-            continue;
-        }
-        try {
-            for (const invoice of readInvoices_(gmail, mailbox, messageRef.id, source)) {
-                loadLedger(+invoice.date.slice(0, 4));  // issued long before the mail, e.g. forwarded much later
-                const key = provider + '|' + invoice.number;
-                if (knownInvoices.has(key)) {
-                    continue;
-                }
-                knownInvoices.add(key);
-                for (const item of invoice.items) {
-                    const ratio = invoice.currency === COST_CURRENCY ? 1 : toCostCurrency_(1, invoice.currency, invoice.date);
-                    newItems.push({
-                        date: invoice.date,
-                        invoice: invoice.number,
-                        kind: item.kind,
-                        tier: item.tier,
-                        description: item.description,
-                        quantity: item.quantity,
-                        unit_price: item.unitPrice,
-                        amount: item.amount,
-                        currency: invoice.currency,
-                        amount_eur: SheetUtil.round(item.amount * ratio, 4),
-                        message_id: messageRef.id,
-                        provider: provider,
-                    });
-                }
-                Logger.log('  Invoice %s of %s: %s %s (%s line items)', invoice.number, invoice.date,
-                    invoice.total, invoice.currency, invoice.items.length);
+    return {
+        /** Read the line items of a year (if not done yet). */
+        load: load,
+
+        /** Whether invoices of a mail are recorded in the years loaded so far. */
+        hasMessage: function(messageId) {
+            return knownMessages.has(messageId);
+        },
+
+        /** Record an invoice (see parseInvoice_), unless it is recorded already.
+         *
+         * @param {Object} invoice The parsed invoice.
+         * @param {string} messageId The ID of the mail the invoice came with (or another note of its origin).
+         */
+        add: function(invoice, messageId) {
+            load(+invoice.date.slice(0, 4));  // issued long before the mail, e.g. forwarded much later
+            const key = provider + '|' + invoice.number;
+            if (knownInvoices.has(key)) {
+                return;
             }
-        } catch (e) {
-            Logger.log('  Failed to read invoice mail %s: %s', messageRef.id, e.message);
-            firstError = firstError || e;
-        }
-    }
+            knownInvoices.add(key);
+            const ratio = invoice.currency === COST_CURRENCY ? 1 : toCostCurrency_(1, invoice.currency, invoice.date);
+            for (const item of invoice.items) {
+                newItems.push({
+                    date: invoice.date,
+                    invoice: invoice.number,
+                    kind: item.kind,
+                    tier: item.tier,
+                    description: item.description,
+                    quantity: item.quantity,
+                    unit_price: item.unitPrice,
+                    amount: item.amount,
+                    currency: invoice.currency,
+                    amount_eur: SheetUtil.round(item.amount * ratio, 4),
+                    message_id: messageId,
+                    provider: provider,
+                });
+            }
+            Logger.log('  Invoice %s of %s: %s %s (%s line items)', invoice.number, invoice.date,
+                invoice.total, invoice.currency, invoice.items.length);
+        },
 
-    Logger.log('  %s invoices: %s mails, %s new line items', source.name, messages.length, newItems.length);
+        newItemCount: function() {
+            return newItems.length;
+        },
 
-    // append to the ledger and recalculate the static data of the months concerned
-    const months = new Set();
-    newItems.sort(function(a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
-    for (const item of newItems) {
-        const year = +item.date.slice(0, 4);
-        (ledger[year] = ledger[year] || []).push(item);
-        months.add(item.date.slice(0, 7));
-    }
-    for (const year of new Set(newItems.map(function(item) { return +item.date.slice(0, 4); }))) {
-        appendInvoiceLedger_(spreadsheet, year, newItems.filter(function(item) { return +item.date.slice(0, 4) === year; }));
-    }
-    for (const yearMonth of Array.from(months).sort()) {
-        const year = +yearMonth.slice(0, 4);
-        updateStaticDataFromInvoices_(spreadsheet, provider, year, +yearMonth.slice(5, 7), ledger[year]);
-    }
-
-    if (firstError) {
-        throw firstError;
-    }
+        /** Append the new line items to the sheets and recalculate the static data of the months concerned. */
+        save: function() {
+            const items = newItems.splice(0, newItems.length);
+            const months = new Set();
+            items.sort(function(a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+            for (const item of items) {
+                const year = +item.date.slice(0, 4);
+                (ledger[year] = ledger[year] || []).push(item);
+                months.add(item.date.slice(0, 7));
+            }
+            for (const year of new Set(items.map(function(item) { return +item.date.slice(0, 4); }))) {
+                appendInvoiceLedger_(spreadsheet, year, items.filter(function(item) { return +item.date.slice(0, 4) === year; }));
+            }
+            for (const yearMonth of Array.from(months).sort()) {
+                const year = +yearMonth.slice(0, 4);
+                updateStaticDataFromInvoices_(spreadsheet, provider, year, +yearMonth.slice(5, 7), ledger[year]);
+            }
+        },
+    };
 }
 
 
-/** Read and parse all invoice PDFs of a source attached to a mail (receipts and other PDFs are ignored). */
+/** Read and parse all invoices of a source in a mail (receipts and other PDFs are ignored).
+ *
+ * These are the invoice PDFs attached to the mail or, if there are none, the PDFs of the Stripe hosted invoice pages
+ * linked in its body (OpenAI mails no invoice PDFs, see CHATGPT_INVOICE_SEARCH).
+ */
 function readInvoices_(gmail, mailbox, messageId, source) {
     const message = gmail.getUserMessage(mailbox, messageId, 'full');
+    const bytesOf = function(body) {
+        return body.attachmentId
+            ? gmail.getUserMessageAttachmentBytes(mailbox, messageId, body.attachmentId)
+            : Utilities.base64DecodeWebSafe(body.data + '='.repeat((4 - (body.data.length % 4)) % 4));
+    };
     const invoices = [];
+    const texts = [];
     const visit = function(part) {
         if (!part) return;
         const body = part.body || {};
         const isPdf = /\.pdf$/i.test(part.filename || '') || part.mimeType === 'application/pdf';
-        if (isPdf && (body.attachmentId || body.data)) {
-            const bytes = body.attachmentId
-                ? gmail.getUserMessageAttachmentBytes(mailbox, messageId, body.attachmentId)
-                : Utilities.base64DecodeWebSafe(body.data + '='.repeat((4 - (body.data.length % 4)) % 4));
-            const invoice = parseInvoice_(PdfText.extractLines(bytes), source);
+        if ((body.attachmentId || body.data) && isPdf) {
+            const invoice = parseInvoice_(PdfText.extractLines(bytesOf(body)), source);
             if (invoice) {
                 invoices.push(invoice);
             }
+        } else if ((body.attachmentId || body.data) && /^text\/(plain|html)$/i.test(part.mimeType || '') && !part.filename) {
+            texts.push(Utilities.newBlob(bytesOf(body)).getDataAsString('UTF-8'));
         }
         (part.parts || []).forEach(visit);
     };
     visit(message.payload);
+
+    if (!invoices.length) {
+        for (const url of stripeInvoicePdfEndpoints_(texts.join('\n'))) {
+            const invoice = parseInvoice_(PdfText.extractLines(fetchStripeInvoicePdf_(url)), source);
+            if (invoice) {
+                invoices.push(invoice);
+            }
+        }
+    }
     return invoices;
+}
+
+
+/** Find the Stripe hosted invoice pages linked in a mail body (see STRIPE_INVOICE_LINK).
+ *
+ * @param {string} text The mail body (plain text and/or HTML).
+ *
+ * @return {Array<string>} The STRIPE_INVOICE_PDF_ENDPOINT URL of each invoice linked (each invoice only once).
+ */
+function stripeInvoicePdfEndpoints_(text) {
+    const urls = {};
+    for (const m of String(text || '').matchAll(STRIPE_INVOICE_LINK)) {
+        if (!urls[m[1]]) {
+            urls[m[1]] = STRIPE_INVOICE_PDF_ENDPOINT + m[1] + (m[2] || '').replace(/&amp;/g, '&');
+        }
+    }
+    return Object.keys(urls).map(function(key) { return urls[key]; });
+}
+
+
+/** Name a Stripe invoice in messages by its STRIPE_INVOICE_PDF_ENDPOINT URL: the account and the start of the invoice
+ *  token (the whole token grants access to the invoice). */
+function stripeInvoiceLabel_(endpointUrl) {
+    return endpointUrl.slice(STRIPE_INVOICE_PDF_ENDPOINT.length).replace(/^(acct_\w+\/\w{0,12}).*$/, '$1...');
+}
+
+
+/** Download the PDF of a Stripe hosted invoice.
+ *
+ * @param {string} endpointUrl The invoice's STRIPE_INVOICE_PDF_ENDPOINT URL (see stripeInvoicePdfEndpoints_).
+ *
+ * @return {Array<number>} The PDF's bytes.
+ */
+function fetchStripeInvoicePdf_(endpointUrl) {
+    const label = stripeInvoiceLabel_(endpointUrl);
+    const fetchOk = function(url, what) {
+        const response = UrlFetchApp.fetch(url, {muteHttpExceptions: true, followRedirects: true});
+        if (response.getResponseCode() !== 200) {
+            throw new Error('HTTP ' + response.getResponseCode() + ' fetching the ' + what + ' of Stripe invoice ' + label);
+        }
+        return response;
+    };
+    const fileUrl = (JSON.parse(fetchOk(endpointUrl, 'PDF link').getContentText()) || {}).file_url;
+    if (!/^https:\/\//.test(fileUrl || '')) {
+        throw new Error('No PDF link for Stripe invoice ' + label);
+    }
+    return fetchOk(fileUrl, 'PDF').getBlob().getBytes();
 }
 
 
