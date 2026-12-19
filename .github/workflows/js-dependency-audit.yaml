@@ -17,7 +17,7 @@ permissions: {}
 
 jobs:
   audit:
-    uses: giantswarm/github-workflows/.github/workflows/js-dependency-audit.yaml@a29532df222ae75da5798fe35b4d66b873492589 # main
+    uses: giantswarm/github-workflows/.github/workflows/js-dependency-audit.yaml@cafbc8a33fe7125ab630392b436e38147365ae99 # main
     permissions:
       contents: read
       pull-requests: write
